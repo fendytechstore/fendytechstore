@@ -270,8 +270,45 @@ window.addEventListener("beforeinstallprompt",e=>{e.preventDefault();deferredIns
 window.addEventListener("appinstalled",()=>{if($("installPwa"))$("installPwa").hidden=true});
 
 document.addEventListener("DOMContentLoaded",()=>{registerStoreWorker();initNotificationControls();$("installPwa")?.addEventListener("click",async()=>{if(!deferredInstallPrompt){alert("Gunakan menu browser: Tambahkan ke layar utama / Install app.");return}deferredInstallPrompt.prompt();await deferredInstallPrompt.userChoice;deferredInstallPrompt=null});if(!good()){msg("Lengkapi koneksi Supabase di config.js.");return}$("exportProductsCsv").onclick=downloadProductsCsv;$("importProductsCsv").onchange=e=>previewProductsCsv(e.target.files[0]);$("runProductsCsv").onclick=applyProductsCsv;$("downloadNewProductsTemplate").onclick=downloadNewProductsTemplate;$("importNewProductsCsv").onchange=e=>previewNewProductsCsv(e.target.files[0]);$("runNewProductsCsv").onclick=applyNewProductsCsv;
-async function start(){let {data:{user}}=await db.auth.getUser();if(!user)return;let {data,error}=await db.from("admin_users").select("user_id").eq("user_id",user.id).maybeSingle();if(error||!data){msg("Akun belum terdaftar sebagai admin. Tambahkan User UID ke tabel admin_users sesuai SETUP.md.");await db.auth.signOut();return}$("login").hidden=true;$("dashboard").hidden=false;await refresh();clearProduct();subscribeOrders()}
-$("loginForm").onsubmit=async e=>{e.preventDefault();let {error}=await db.auth.signInWithPassword({email:$("email").value,password:$("password").value});if(error){msg(error.message);return}await start()};$("enableOrderNotifications").onclick=async()=>{if(!("Notification"in window)){alert("Browser ini tidak mendukung notifikasi desktop.");return}let permission=await Notification.requestPermission();alert(permission==="granted"?"Notifikasi pesanan berhasil diaktifkan.":"Izin notifikasi belum diberikan.")};$("logout").onclick=async()=>{await db.auth.signOut();location.reload()};db.auth.getSession().then(({data})=>{if(data.session)start()});
+ let mfaFactorId=null,mfaMode="challenge";
+ async function showDashboard(){
+  $("mfaPanel").hidden=true;$("loginForm").hidden=true;$("login").hidden=true;$("dashboard").hidden=false;
+  await refresh();clearProduct();subscribeOrders();
+ }
+ async function beginAdminVerification(){
+  const {data:{user},error:userError}=await db.auth.getUser();
+  if(userError||!user)return;
+  const {data:admin,error:adminError}=await db.from("admin_users").select("user_id").eq("user_id",user.id).maybeSingle();
+  if(adminError||!admin){msg("Akun ini belum terdaftar sebagai admin. Silakan hubungi pemilik toko.");await db.auth.signOut();$("mfaPanel").hidden=true;$("loginForm").hidden=false;return}
+  const {data:aal,error:aalError}=await db.auth.mfa.getAuthenticatorAssuranceLevel();
+  if(aalError)throw aalError;
+  if(aal?.currentLevel==="aal2"){await showDashboard();return}
+  const {data:factors,error:factorError}=await db.auth.mfa.listFactors();
+  if(factorError)throw factorError;
+  const verified=(factors?.totp||[]).filter(f=>f.status==="verified");
+  $("loginForm").hidden=true;$("mfaPanel").hidden=false;$("mfaCode").value="";
+  if(verified.length){
+   mfaFactorId=verified[0].id;mfaMode="challenge";
+   $("mfaTitle").textContent="Verifikasi Google Authenticator";
+   $("mfaInstructions").textContent="Masukkan kode 6 digit yang sedang tampil di aplikasi Google Authenticator.";
+   $("mfaEnrollInfo").hidden=true;$("mfaSubmit").textContent="Verifikasi dan masuk";
+  }else{
+   // Bersihkan faktor TOTP yang belum selesai didaftarkan, lalu buat QR baru.
+   for(const f of (factors?.totp||[]).filter(x=>x.status!=="verified")){await db.auth.mfa.unenroll({factorId:f.id})}
+   const {data:enrolled,error:enrollError}=await db.auth.mfa.enroll({factorType:"totp",friendlyName:"FENDY STORE Admin"});
+   if(enrollError)throw enrollError;
+   mfaFactorId=enrolled.id;mfaMode="enroll";
+   $("mfaTitle").textContent="Aktifkan Google Authenticator";
+   $("mfaInstructions").textContent="Ini pengaturan pertama kali. Hubungkan aplikasi Authenticator sebelum masuk ke dashboard.";
+   $("mfaEnrollInfo").hidden=false;$("mfaQr").src=enrolled.totp.qr_code;$("mfaSecret").textContent=enrolled.totp.secret;
+   $("mfaSubmit").textContent="Aktifkan dan masuk";
+  }
+  $("mfaCode").focus();
+ }
+ $("loginForm").onsubmit=async e=>{e.preventDefault();msg("Memeriksa akun...");const {error}=await db.auth.signInWithPassword({email:$("email").value,password:$("password").value});if(error){msg(error.message);return}try{await beginAdminVerification()}catch(err){msg("Gagal menyiapkan verifikasi: "+(err.message||err));}}
+ $("mfaForm").onsubmit=async e=>{e.preventDefault();const code=$("mfaCode").value.trim();if(!/^\d{6}$/.test(code)){msg("Masukkan kode 6 digit.");return}$("mfaSubmit").disabled=true;$("mfaSubmit").textContent="Memeriksa kode...";try{const {error}=await db.auth.mfa.challengeAndVerify({factorId:mfaFactorId,code});if(error)throw error;const {data:aal,error:aalError}=await db.auth.mfa.getAuthenticatorAssuranceLevel();if(aalError)throw aalError;if(aal?.currentLevel!=="aal2")throw Error("Verifikasi belum mencapai tingkat keamanan AAL2. Coba lagi.");await showDashboard()}catch(err){msg("Kode salah atau kedaluwarsa: "+(err.message||err));$("mfaCode").value="";$("mfaCode").focus()}finally{$("mfaSubmit").disabled=false;$("mfaSubmit").textContent=mfaMode==="enroll"?"Aktifkan dan masuk":"Verifikasi dan masuk"}}
+ $("mfaCancel").onclick=async()=>{await db.auth.signOut();location.reload()};
+ $("enableOrderNotifications").onclick=async()=>{if(!("Notification"in window)){alert("Browser ini tidak mendukung notifikasi desktop.");return}let permission=await Notification.requestPermission();alert(permission==="granted"?"Notifikasi pesanan berhasil diaktifkan.":"Izin notifikasi belum diberikan.")};$("logout").onclick=async()=>{await db.auth.signOut();location.reload()};db.auth.getSession().then(({data})=>{if(data.session)beginAdminVerification().catch(err=>msg("Verifikasi admin gagal: "+(err.message||err)))});
 document.querySelectorAll("[data-tab]").forEach(b=>b.onclick=()=>{document.querySelectorAll("[data-tab]").forEach(x=>x.classList.toggle("active",x===b));["overview","categories","brands","products","banners","orders","tracking","social","map"].forEach(t=>$("tab-"+t).hidden=t!==b.dataset.tab);$("pageTitle").textContent=b.textContent.trim().replace(/^[^A-Za-z]+/,"")});
 ["brandSearch","productSearch","productStatusFilter"].forEach(id=>$(id)?.addEventListener(id==="productStatusFilter"?"change":"input",renderTables));
 function subscribeOrders(){if(!db)return;try{db.channel("admin-order-alerts").on("postgres_changes",{event:"INSERT",schema:"public",table:"orders"},payload=>{const a=$("orderAlert");a.hidden=false;a.textContent="🔔 Pesanan baru masuk: "+(payload.new.order_code||"Pesanan baru");showOrderNotification(payload.new);refresh()}).subscribe()}catch(e){console.warn("Realtime pesanan tidak aktif",e)}}
